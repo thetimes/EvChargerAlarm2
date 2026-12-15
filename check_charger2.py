@@ -20,6 +20,7 @@ MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
 SEARCH_ROWS_PER_PAGE = min(1000, max(100, int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))))
 SEARCH_MAX_PAGES = max(1, min(10, int(os.environ.get("SEARCH_MAX_PAGES", "5"))))
 SEARCH_CACHE_TTL_SEC = float(os.environ.get("SEARCH_CACHE_TTL_SEC", "300"))
+MAX_SEARCH_DISPLAY = 10
 
 BASE_URL = "https://apis.data.go.kr/B552584/EvCharger"
 RETRYABLE_EXCEPTIONS = (
@@ -89,7 +90,7 @@ STATUS_LABELS = {
     "9": "상태미확인",
 }
 
-_SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_SEARCH_CACHE: dict[str, tuple[float, tuple[list[dict], bool]]] = {}
 
 
 def now_kst_str() -> str:
@@ -300,10 +301,10 @@ def extract_zcode_and_keywords(raw_query: str) -> tuple[str | None, list[str], s
     return zcode, keywords, canonical_key
 
 
-def search_chargers(keyword: str) -> list[dict]:
+def search_chargers(keyword: str) -> tuple[list[dict], bool]:
     clean_kw = keyword.strip()
     if not clean_kw:
-        return []
+        return [], False
 
     t0 = time.monotonic()
     zcode, keywords, canonical_key = extract_zcode_and_keywords(clean_kw)
@@ -311,13 +312,16 @@ def search_chargers(keyword: str) -> list[dict]:
     now_mono = time.monotonic()
     cached = _SEARCH_CACHE.get(canonical_key)
     if cached and (now_mono - cached[0]) <= SEARCH_CACHE_TTL_SEC:
+        cached_items, cached_has_more = cached[1]
         print(f"[{now_kst_str()}] 검색 캐시 적중: '{clean_kw}' -> {canonical_key}")
-        return list(cached[1])
+        return list(cached_items), cached_has_more
 
     matched: list[dict] = []
     seen_keys: set[str] = set()
+    has_more = False
 
     def collect_from_items(items: list[dict]) -> None:
+        nonlocal has_more
         for item in items:
             stat_id = str(item.get("statId", "")).strip()
             chger_id = normalize_chger_id(str(item.get("chgerId", "")).strip())
@@ -332,15 +336,17 @@ def search_chargers(keyword: str) -> list[dict]:
             haystack = f"{stat_id} {stat_nm} {addr} {busi_nm} {item.get('location', '')}".lower()
             if all(kw in haystack for kw in keywords):
                 seen_keys.add(key)
-                matched.append({
-                    "statId": stat_id,
-                    "chgerId": chger_id,
-                    "statNm": stat_nm or stat_id,
-                    "busiNm": busi_nm,
-                    "addr": addr,
-                    "stat": stat_code,
-                })
-                if len(matched) >= 10:
+                if len(matched) < MAX_SEARCH_DISPLAY:
+                    matched.append({
+                        "statId": stat_id,
+                        "chgerId": chger_id,
+                        "statNm": stat_nm or stat_id,
+                        "busiNm": busi_nm,
+                        "addr": addr,
+                        "stat": stat_code,
+                    })
+                else:
+                    has_more = True
                     break
 
     if len(keywords) == 1 and len(keywords[0]) <= 10 and keywords[0].replace("-", "").isalnum():
@@ -357,7 +363,7 @@ def search_chargers(keyword: str) -> list[dict]:
     max_pages = SEARCH_MAX_PAGES
     base_params: dict[str, str] = {"zcode": zcode} if zcode else {}
 
-    if len(matched) < 10:
+    if not has_more:
         for page in range(1, max_pages + 1):
             items, total_count = fetch_charger_page(
                 base_params,
@@ -369,22 +375,24 @@ def search_chargers(keyword: str) -> list[dict]:
             if not items:
                 break
             collect_from_items(items)
-            if len(matched) >= 10:
+            if has_more:
                 break
             if total_count > 0 and page * rows_per_page >= total_count:
                 break
 
+    count_label = f"{len(matched)}건 이상" if has_more else f"{len(matched)}건"
     print(
         f"[{now_kst_str()}] 검색 완료 ('{clean_kw}' -> {canonical_key}, "
-        f"결과={len(matched)}건, 소요={round(time.monotonic() - t0, 2)}초)"
+        f"결과={count_label}, 소요={round(time.monotonic() - t0, 2)}초)"
     )
-    _SEARCH_CACHE[canonical_key] = (time.monotonic(), list(matched))
-    return matched
+    _SEARCH_CACHE[canonical_key] = (time.monotonic(), (list(matched), has_more))
+    return matched, has_more
 
 
-def add_targets_by_tokens(state: dict, tokens: list[str]) -> list[str]:
-    existing = {format_target_key(t.get("statId", ""), t.get("chgerId")) for t in state["targets"]}
+def add_targets_by_tokens(state: dict, tokens: list[str]) -> tuple[list[str], list[str]]:
+    existing = {format_target_key(t.get("statId", ""), t.get("chgerId")): t for t in state["targets"]}
     added_labels: list[str] = []
+    already_labels: list[str] = []
 
     for tok in tokens:
         clean = tok.strip()
@@ -404,16 +412,20 @@ def add_targets_by_tokens(state: dict, tokens: list[str]) -> list[str]:
             stat_nm = stat_id
 
         key = format_target_key(stat_id, chger_id)
-        if key not in existing:
+        label = f"{stat_nm} ({key})"
+        if key in existing:
+            cur_nm = existing[key].get("statNm") or stat_nm
+            already_labels.append(f"{cur_nm} ({key})")
+        else:
             state["targets"].append({
                 "statId": stat_id,
                 "chgerId": chger_id,
                 "statNm": stat_nm,
             })
-            existing.add(key)
-            added_labels.append(f"{stat_nm} ({key})")
+            existing[key] = state["targets"][-1]
+            added_labels.append(label)
 
-    return added_labels
+    return added_labels, already_labels
 
 
 def remove_targets_by_tokens(state: dict, tokens: list[str]) -> list[str]:
@@ -476,20 +488,24 @@ def handle_find_command(state: dict, query: str, chat_id: str) -> None:
     if not query.strip():
         send_telegram("사용법: /find [시/도] [동/지역] [사업자명]\n예: /find 대전 둔산동 차지비", chat_id=chat_id)
         return
-    results = search_chargers(query)
+    results, has_more = search_chargers(query)
     state["last_search"] = results
     if not results:
         send_telegram(f"🔍 '{query}' 검색 결과가 없습니다. (/find 대전 둔산동 처럼 범위를 넓혀 보세요.)", chat_id=chat_id)
         return
 
-    lines = [f"🔍 '{query}' 검색 결과 ({now_kst_str()})"]
+    count_text = f"{len(results)}건 이상" if has_more else f"{len(results)}건"
+    lines = [f"🔍 '{query}' 검색 결과 ({count_text}, 상위 {len(results)}건 표시) - {now_kst_str()}"]
+    if has_more:
+        lines.append("💡 검색 결과가 10건 이상 있습니다. 동·건물명·사업자명 등 키워드를 추가해 검색어를 구체화해 보세요.")
+
     buttons: list[list[dict]] = []
     for idx, item in enumerate(results, start=1):
         stat_label = STATUS_LABELS.get(item["stat"], item["stat"] or "없음")
         key = f"{item['statId']}:{item['chgerId']}"
         busi_part = f" | {item['busiNm']}" if item.get("busiNm") else ""
         lines.append(
-            f"{idx}. {item['statNm']} [{key}]{busi_part}\n"
+            f"\n{idx}. {item['statNm']} [{key}]{busi_part}\n"
             f"   - 상태: {item['stat']}({stat_label}) | {item['addr']}"
         )
         buttons.append([{
@@ -561,10 +577,15 @@ def process_telegram_updates(state: dict) -> bool:
                     state_changed = True
                 elif cmd == "/add":
                     tokens = [x.strip() for x in arg.replace(" ", ",").split(",") if x.strip()]
-                    added = add_targets_by_tokens(state, tokens)
+                    added, already = add_targets_by_tokens(state, tokens)
+                    msgs: list[str] = []
                     if added:
-                        send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=msg_chat_id)
+                        msgs.append(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added))
                         state_changed = True
+                    if already:
+                        msgs.append(f"ℹ️ 이미 감시 중인 대상 ({now_kst_str()}):\n- " + "\n- ".join(already))
+                    if msgs:
+                        send_telegram("\n\n".join(msgs), chat_id=msg_chat_id)
                     else:
                         send_telegram("추가할 대상을 찾지 못했습니다. /find 후 /add 1 또는 /add 충전소ID:01로 입력하세요.", chat_id=msg_chat_id)
                 elif cmd == "/del":
@@ -596,11 +617,17 @@ def process_telegram_updates(state: dict) -> bool:
                 action, raw_val = data_str.split(":", 1)
                 try:
                     if action == "add":
-                        added = add_targets_by_tokens(state, [raw_val])
+                        added, already = add_targets_by_tokens(state, [raw_val])
                         if added:
                             answer_callback(cq_id, "감시 대상에 추가했습니다.")
-                            send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=cq_chat_id)
+                            text_out = f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added)
+                            if already:
+                                text_out += "\n\nℹ️ 이미 감시 중:\n- " + "\n- ".join(already)
+                            send_telegram(text_out, chat_id=cq_chat_id)
                             state_changed = True
+                        elif already:
+                            answer_callback(cq_id, "이미 감시 중인 충전소입니다.")
+                            send_telegram(f"ℹ️ 이미 감시 중인 대상입니다 ({now_kst_str()}):\n- " + "\n- ".join(already), chat_id=cq_chat_id)
                         else:
                             answer_callback(cq_id, "추가할 항목을 찾지 못했습니다.")
                     elif action == "del":
