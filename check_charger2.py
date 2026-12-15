@@ -748,10 +748,11 @@ def main() -> None:
         elapsed_sec = round(time.monotonic() - start_mono, 1)
         end_wall = now_kst_str()
         send_telegram(
-            f"🏁 [프로젝트2] 충전소 실시간 감시 종료\n"
+            f"⏹️ [프로젝트2] 이번 감시 회차 완료\n"
             f"- 상태: {run_status}\n"
-            f"- 종료 시각: {end_wall}\n"
-            f"- 소요 시간: {elapsed_sec}초"
+            f"- 완료 시각: {end_wall}\n"
+            f"- 이번 실행 시간: {elapsed_sec}초\n"
+            f"- 안내: 반복 실행(스케줄/루프) 설정에 따라 다음 회차에서 이어집니다."
         )
 
 
