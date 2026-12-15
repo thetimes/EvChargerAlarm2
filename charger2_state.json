@@ -1,0 +1,14 @@
+{
+  "targets": [
+    {
+      "statId": "PI700256",
+      "chgerId": "02",
+      "statNm": "대전서구청 둔산3동행정복지센터"
+    }
+  ],
+  "statuses": {
+    "PI700256:02": "3"
+  },
+  "last_update_id": 750557215,
+  "last_search": []
+}
