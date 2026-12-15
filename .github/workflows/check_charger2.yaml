@@ -11,7 +11,7 @@ on:
         default: "PI700256:02"
 
 concurrency:
-  group: check-charger-interactive
+  group: find-charger-interactive
   cancel-in-progress: false
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
       CHARGER_API_KEY: ${{ secrets.CHARGER_API_KEY }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      STATE_FILE: "charger_state_tg.json"
+      STATE_FILE: "charger2_state.json"
       DEFAULT_TARGETS: ${{ github.event.inputs.default_targets || 'PI700256:02' }}
       POLL_INTERVAL_SEC: "30"
       MAX_RUNTIME_SEC: "270"
@@ -42,12 +42,12 @@ jobs:
       - name: Run interactive charger watch
         run: python check_charger2.py
 
-      - name: Commit charger_state_tg.json
+      - name: Commit charger2_state.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add charger_state_tg.json
+          git add charger2_state.json
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update charger_state_tg.json"
+            git commit -m "chore: update charger2_state.json"
             git push
           fi
