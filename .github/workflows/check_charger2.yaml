@@ -1,0 +1,53 @@
+name: Interactive EV Charger Watch (30s Loop)
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      default_targets:
+        description: "초기 기본 감시 대상 (예: PI700256:02)"
+        required: false
+        default: "PI700256:02"
+
+concurrency:
+  group: check-charger-interactive
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHARGER_API_KEY: ${{ secrets.CHARGER_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      STATE_FILE: "charger_state_tg.json"
+      DEFAULT_TARGETS: ${{ github.event.inputs.default_targets || 'PI700256:02' }}
+      POLL_INTERVAL_SEC: "30"
+      MAX_RUNTIME_SEC: "270"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run interactive charger watch
+        run: python check_charger2.py
+
+      - name: Commit charger_state_tg.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add charger_state_tg.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update charger_state_tg.json"
+            git push
+          fi
