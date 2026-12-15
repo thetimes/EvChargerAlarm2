@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import RemoteDisconnected
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -18,7 +19,8 @@ DEFAULT_TARGETS = os.environ.get("DEFAULT_TARGETS", "").strip()
 POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "30"))
 MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
 SEARCH_ROWS_PER_PAGE = int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))
-SEARCH_MAX_PAGES = int(os.environ.get("SEARCH_MAX_PAGES", "10"))
+SEARCH_MAX_PAGES = int(os.environ.get("SEARCH_MAX_PAGES", "5"))
+SEARCH_CACHE_TTL_SEC = float(os.environ.get("SEARCH_CACHE_TTL_SEC", "180"))
 
 BASE_URL = "https://apis.data.go.kr/B552584/EvCharger"
 RETRYABLE_EXCEPTIONS = (
@@ -30,6 +32,54 @@ RETRYABLE_EXCEPTIONS = (
     json.JSONDecodeError,
 )
 
+REGION_ZCODE_MAP = {
+    "서울": "11",
+    "서울시": "11",
+    "서울특별시": "11",
+    "부산": "26",
+    "부산시": "26",
+    "부산광역시": "26",
+    "대구": "27",
+    "대구시": "27",
+    "대구광역시": "27",
+    "인천": "28",
+    "인천시": "28",
+    "인천광역시": "28",
+    "광주": "29",
+    "광주시": "29",
+    "광주광역시": "29",
+    "대전": "30",
+    "대전시": "30",
+    "대전광역시": "30",
+    "울산": "31",
+    "울산시": "31",
+    "울산광역시": "31",
+    "세종": "36",
+    "세종시": "36",
+    "세종특별자치시": "36",
+    "경기": "41",
+    "경기도": "41",
+    "강원": "42",
+    "강원도": "42",
+    "강원특별자치도": "42",
+    "충북": "43",
+    "충청북도": "43",
+    "충남": "44",
+    "충청남도": "44",
+    "전북": "45",
+    "전라북도": "45",
+    "전북특별자치도": "45",
+    "전남": "46",
+    "전라남도": "46",
+    "경북": "47",
+    "경상북도": "47",
+    "경남": "48",
+    "경상남도": "48",
+    "제주": "50",
+    "제주도": "50",
+    "제주특별자치도": "50",
+}
+
 STATUS_LABELS = {
     "0": "알수없음",
     "1": "통신이상",
@@ -40,6 +90,8 @@ STATUS_LABELS = {
     "6": "예약중",
     "9": "상태미확인",
 }
+
+_SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 
 def now_kst_str() -> str:
@@ -63,7 +115,12 @@ def format_target_key(stat_id: str, chger_id: str | None) -> str:
     return f"{stat_id}:{normalize_chger_id(chger_id)}" if chger_id else f"{stat_id}:ALL"
 
 
-def urlopen_with_retry(req: urllib.request.Request, timeout: int = 25, retries: int = 3, base_delay: float = 1.5) -> bytes:
+def urlopen_with_retry(
+    req: urllib.request.Request,
+    timeout: int = 25,
+    retries: int = 3,
+    base_delay: float = 1.5,
+) -> bytes:
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -124,7 +181,11 @@ def build_request_url(operation: str, params: dict[str, str]) -> str:
     return f"{BASE_URL}/{clean_op}?serviceKey={encoded_key}&{query_str}"
 
 
-def fetch_charger_page(params: dict[str, str], page_no: str = "1", num_of_rows: str = "100") -> tuple[list[dict], int]:
+def fetch_charger_page(
+    params: dict[str, str],
+    page_no: str = "1",
+    num_of_rows: str = "100",
+) -> tuple[list[dict], int]:
     query = {"pageNo": page_no, "numOfRows": num_of_rows, "dataType": "JSON", **params}
     url = build_request_url("getChargerInfo", query)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Connection": "close"})
@@ -145,11 +206,6 @@ def fetch_charger_page(params: dict[str, str], page_no: str = "1", num_of_rows: 
     if isinstance(items, dict):
         return [items], total_count
     return list(items or []), total_count
-
-
-def fetch_charger_items(params: dict[str, str], page_no: str = "1", num_of_rows: str = "100") -> list[dict]:
-    items, _ = fetch_charger_page(params, page_no=page_no, num_of_rows=num_of_rows)
-    return items
 
 
 def telegram_api(method: str, params: dict | None = None) -> dict:
@@ -183,24 +239,77 @@ def answer_callback(callback_query_id: str, text: str) -> None:
     telegram_api("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text})
 
 
+def parse_find_query(raw_query: str) -> tuple[list[str], list[str], str | None]:
+    quoted = [
+        (m[0] or m[1]).strip().lower()
+        for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', raw_query)
+        if (m[0] or m[1]).strip()
+    ]
+    remainder = re.sub(r'"[^"]+"|\'[^\']+\'', " ", raw_query)
+    plain_tokens = [tok.strip().lower() for tok in remainder.split() if tok.strip()]
+
+    zcode: str | None = None
+    addr_tokens: list[str] = []
+    biz_tokens: list[str] = []
+
+    if len(quoted) >= 2:
+        addr_tokens.append(quoted[0])
+        biz_tokens.extend(quoted[1:])
+        for tok in plain_tokens:
+            if tok in REGION_ZCODE_MAP and not zcode:
+                zcode = REGION_ZCODE_MAP[tok]
+            else:
+                addr_tokens.append(tok)
+    elif len(quoted) == 1:
+        biz_tokens.append(quoted[0])
+        for tok in plain_tokens:
+            if tok in REGION_ZCODE_MAP and not zcode:
+                zcode = REGION_ZCODE_MAP[tok]
+            else:
+                addr_tokens.append(tok)
+    else:
+        for tok in plain_tokens:
+            if tok in REGION_ZCODE_MAP and not zcode:
+                zcode = REGION_ZCODE_MAP[tok]
+                addr_tokens.append(tok)
+            elif tok.endswith(("동", "구", "시", "군", "읍", "면", "로", "길", "가", "리")):
+                addr_tokens.append(tok)
+            else:
+                biz_tokens.append(tok)
+
+    if not addr_tokens and not biz_tokens:
+        addr_tokens = plain_tokens
+
+    return addr_tokens, biz_tokens, zcode
+
+
 def search_chargers(keyword: str) -> list[dict]:
     clean_kw = keyword.strip()
     if not clean_kw:
         return []
 
-    tokens = [tok.strip().lower() for tok in clean_kw.split() if tok.strip()]
+    cache_key = clean_kw.lower()
+    now_mono = time.monotonic()
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached and (now_mono - cached[0]) <= SEARCH_CACHE_TTL_SEC:
+        print(f"[{now_kst_str()}] 검색 캐시 적중: '{clean_kw}'")
+        return list(cached[1])
+
+    addr_tokens, biz_tokens, zcode = parse_find_query(clean_kw)
+    all_tokens = [tok.strip().lower() for tok in re.sub(r'["\']', " ", clean_kw).split() if tok.strip()]
+
     matched: list[dict] = []
     seen_keys: set[str] = set()
 
-    def matches_all_tokens(item: dict) -> bool:
-        haystack = " ".join([
-            str(item.get("statId", "")),
-            str(item.get("statNm", "")),
-            str(item.get("addr", "")),
-            str(item.get("busiNm", "")),
-            str(item.get("location", "")),
-        ]).lower()
-        return all(tok in haystack for tok in tokens)
+    def matches_item(item: dict) -> bool:
+        addr_text = f"{item.get('addr', '')} {item.get('location', '')}".lower()
+        biz_text = f"{item.get('busiNm', '')} {item.get('statNm', '')}".lower()
+        full_text = f"{item.get('statId', '')} {item.get('statNm', '')} {item.get('addr', '')} {item.get('busiNm', '')} {item.get('location', '')}".lower()
+
+        addr_ok = all(tok in addr_text or tok in full_text for tok in addr_tokens)
+        biz_ok = all(tok in biz_text for tok in biz_tokens)
+        fallback_ok = all(tok in full_text for tok in all_tokens)
+        return (addr_ok and biz_ok) or fallback_ok
 
     def collect_from_items(items: list[dict]) -> None:
         for item in items:
@@ -213,7 +322,7 @@ def search_chargers(keyword: str) -> list[dict]:
             key = f"{stat_id}:{chger_id}"
             if key in seen_keys:
                 continue
-            if matches_all_tokens(item):
+            if matches_item(item):
                 seen_keys.add(key)
                 matched.append({
                     "statId": stat_id,
@@ -226,17 +335,19 @@ def search_chargers(keyword: str) -> list[dict]:
                 if len(matched) >= 10:
                     break
 
-    # 1) 단일 단어 ID 형태면 statId로 우선 조회
-    if len(tokens) == 1 and len(clean_kw) <= 10 and clean_kw.replace("-", "").isalnum():
-        items, _ = fetch_charger_page({"statId": clean_kw.upper()}, page_no="1", num_of_rows="100")
+    # 1) 단일 토큰 ID 형식이면 statId로 우선 조회
+    if len(all_tokens) == 1 and len(all_tokens[0]) <= 10 and all_tokens[0].replace("-", "").isalnum():
+        items, _ = fetch_charger_page({"statId": all_tokens[0].upper()}, page_no="1", num_of_rows="100")
         collect_from_items(items)
 
-    # 2) 다중 키워드(예: 둔산동 차지비) 또는 이름/주소/사업자명 검색: 1000건 단위로 여러 페이지 순회
+    # 2) 지역(zcode) 또는 전국 페이지 스캔 (조기 종료 및 totalCount 활용)
     rows_per_page = max(1000, SEARCH_ROWS_PER_PAGE)
     max_pages = max(1, SEARCH_MAX_PAGES)
+    base_params: dict[str, str] = {"zcode": zcode} if zcode else {}
+
     if len(matched) < 10:
         for page in range(1, max_pages + 1):
-            items, total_count = fetch_charger_page({}, page_no=str(page), num_of_rows=str(rows_per_page))
+            items, total_count = fetch_charger_page(base_params, page_no=str(page), num_of_rows=str(rows_per_page))
             if not items:
                 break
             collect_from_items(items)
@@ -245,6 +356,7 @@ def search_chargers(keyword: str) -> list[dict]:
             if total_count > 0 and page * rows_per_page >= total_count:
                 break
 
+    _SEARCH_CACHE[cache_key] = (time.monotonic(), list(matched))
     return matched
 
 
@@ -314,13 +426,13 @@ def remove_targets_by_tokens(state: dict, tokens: list[str]) -> list[str]:
 def handle_help_command(chat_id: str) -> None:
     help_text = (
         f"📖 전기차 충전소 실시간 감시 봇 사용법 ({now_kst_str()})\n\n"
-        "1️⃣ 충전소 검색 (공백으로 여러 조건 조합 가능)\n"
-        "• /find 키워드1 키워드2 ...\n"
-        "  - 충전소명, 주소, 사업자명 또는 충전소 ID를 모두 만족하는 항목을 검색합니다.\n"
-        "  - 예: /find 둔산동 차지비  또는  /find 강남역  또는  /find PI700256\n\n"
+        "1️⃣ 충전소 검색 (지역·동·사업자명 조합 가능)\n"
+        "• /find [시/도] [동/구/로] [사업자명/충전소명]\n"
+        "  - 예: /find 대전 둔산동 차지비\n"
+        "  - 예: /find \"둔산동\" \"차지비\"\n"
+        "  - 예: /find PI700256\n\n"
         "2️⃣ 감시 대상 추가\n"
         "• /add 번호 또는 충전소ID:충전기번호\n"
-        "  - 직전 /find 검색 결과 번호 또는 직접 ID를 입력해 추가합니다.\n"
         "  - 예: /add 1,2  또는  /add PI700256:02\n"
         "  - 검색 결과 아래의 [➕ 추가] 버튼을 눌러도 바로 등록됩니다.\n\n"
         "3️⃣ 감시 목록 확인\n"
@@ -328,7 +440,6 @@ def handle_help_command(chat_id: str) -> None:
         "  - 현재 감시 중인 충전기 목록과 최근 확인 상태를 보여줍니다.\n\n"
         "4️⃣ 감시 대상 해제\n"
         "• /del 번호 또는 충전소ID:충전기번호\n"
-        "  - /list 목록 번호 또는 직접 ID로 감시에서 제외합니다.\n"
         "  - 예: /del 1  또는  /del PI700256:02\n"
         "  - /list 아래의 [❌ 해제] 버튼을 눌러도 바로 해제됩니다.\n\n"
         "5️⃣ 도움말 다시 보기\n"
@@ -341,12 +452,12 @@ def handle_help_command(chat_id: str) -> None:
 
 def handle_find_command(state: dict, query: str, chat_id: str) -> None:
     if not query.strip():
-        send_telegram("사용법: /find [동/지역] [충전소명/사업자명]\n예: /find 둔산동 차지비", chat_id=chat_id)
+        send_telegram("사용법: /find [시/도] [동/지역] [사업자명]\n예: /find 대전 둔산동 차지비", chat_id=chat_id)
         return
     results = search_chargers(query)
     state["last_search"] = results
     if not results:
-        send_telegram(f"🔍 '{query}' 검색 결과가 없습니다. (충전소 ID나 다른 지역/사업자명으로 다시 시도해 보세요.)", chat_id=chat_id)
+        send_telegram(f"🔍 '{query}' 검색 결과가 없습니다. (지역·동 또는 사업자명을 넓혀서 다시 시도해 보세요.)", chat_id=chat_id)
         return
 
     lines = [f"🔍 '{query}' 검색 결과 ({now_kst_str()})"]
