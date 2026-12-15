@@ -17,15 +17,14 @@ DEFAULT_TARGETS = os.environ.get("DEFAULT_TARGETS", "").strip()
 
 POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "30"))
 MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
-SEARCH_ROWS_PER_PAGE = int(os.environ.get("SEARCH_ROWS_PER_PAGE", "5000"))
-SEARCH_MAX_PAGES = int(os.environ.get("SEARCH_MAX_PAGES", "2"))
+SEARCH_ROWS_PER_PAGE = min(1000, max(100, int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))))
+SEARCH_MAX_PAGES = max(1, min(10, int(os.environ.get("SEARCH_MAX_PAGES", "5"))))
 SEARCH_CACHE_TTL_SEC = float(os.environ.get("SEARCH_CACHE_TTL_SEC", "300"))
 
 BASE_URL = "https://apis.data.go.kr/B552584/EvCharger"
 RETRYABLE_EXCEPTIONS = (
     RemoteDisconnected,
     urllib.error.URLError,
-    urllib.error.HTTPError,
     TimeoutError,
     ConnectionError,
     json.JSONDecodeError,
@@ -114,6 +113,14 @@ def format_target_key(stat_id: str, chger_id: str | None) -> str:
     return f"{stat_id}:{normalize_chger_id(chger_id)}" if chger_id else f"{stat_id}:ALL"
 
 
+def is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, RETRYABLE_EXCEPTIONS):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return False
+
+
 def urlopen_with_retry(
     req: urllib.request.Request,
     timeout: int = 20,
@@ -125,8 +132,10 @@ def urlopen_with_retry(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
-        except RETRYABLE_EXCEPTIONS as exc:
+        except Exception as exc:
             last_exc = exc
+            if not is_retryable_error(exc):
+                raise
             print(f"[{now_kst_str()}] 네트워크/API 요청 재시도 ({attempt}/{retries}): {type(exc).__name__}: {exc}")
             if attempt < retries:
                 time.sleep(base_delay * attempt)
@@ -185,14 +194,27 @@ def fetch_charger_page(
     page_no: str = "1",
     num_of_rows: str = "100",
     timeout: int = 20,
-    retries: int = 3,
+    retries: int = 2,
 ) -> tuple[list[dict], int]:
-    query = {"pageNo": page_no, "numOfRows": num_of_rows, "dataType": "JSON", **params}
+    safe_page = str(max(1, int(str(page_no).strip() or "1")))
+    safe_rows = str(max(1, min(9999, int(str(num_of_rows).strip() or "100"))))
+    clean_params = {k: str(v).strip() for k, v in params.items() if v is not None and str(v).strip() != ""}
+
+    query = {"pageNo": safe_page, "numOfRows": safe_rows, "dataType": "JSON", **clean_params}
     url = build_request_url("getChargerInfo", query)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Connection": "close"})
-    raw = urlopen_with_retry(req, timeout=timeout, retries=retries, base_delay=1.0)
-    data = json.loads(raw.decode("utf-8"))
 
+    try:
+        raw = urlopen_with_retry(req, timeout=timeout, retries=retries, base_delay=1.0)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"getChargerInfo HTTP {exc.code} ({exc.reason}) | body={err_body} | params={query}") from exc
+
+    data = json.loads(raw.decode("utf-8"))
     if isinstance(data, dict) and data.get("OpenAPI_ServiceResponse"):
         raise RuntimeError(f"OpenAPI 오류 응답: {data['OpenAPI_ServiceResponse']}")
 
@@ -209,13 +231,13 @@ def fetch_charger_page(
     return list(items or []), total_count
 
 
-def telegram_api(method: str, params: dict | None = None) -> dict:
+def telegram_api(method: str, params: dict | None = None, retries: int = 2) -> dict:
     if not BOT_TOKEN:
         return {"ok": False, "result": []}
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     data = urllib.parse.urlencode(params or {}).encode("utf-8") if params else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
-    raw = urlopen_with_retry(req, timeout=15, retries=2, base_delay=0.8)
+    raw = urlopen_with_retry(req, timeout=15, retries=retries, base_delay=0.8)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -224,7 +246,8 @@ def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str |
     if not BOT_TOKEN or not target_chat:
         print("텔레그램 설정이 없어 발송을 건너뜁니다.")
         return
-    payload: dict[str, str] = {"chat_id": target_chat, "text": message}
+    safe_text = message if len(message) <= 3800 else (message[:3780] + "\n...(내용 일부 생략)")
+    payload: dict[str, str] = {"chat_id": target_chat, "text": safe_text}
     if reply_markup is not None:
         payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -237,14 +260,14 @@ def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str |
 def answer_callback(callback_query_id: str, text: str) -> None:
     if not BOT_TOKEN or not callback_query_id:
         return
-    telegram_api("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text})
+    safe_text = text[:180]
+    try:
+        telegram_api("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": safe_text}, retries=1)
+    except Exception as exc:
+        print(f"[{now_kst_str()}] answerCallbackQuery 생략/실패(무시): {type(exc).__name__}: {exc}")
 
 
 def normalize_region_token(token: str) -> tuple[str | None, str]:
-    """
-    지역 토큰을 정규화해 (zcode, 정규화된_토큰)을 반환합니다.
-    예: '대전' -> ('30', '대전'), '대전시' -> ('30', '대전'), '둔산동' -> (None, '둔산동'), '둔산' -> (None, '둔산')
-    """
     t = token.strip().lower()
     if t in REGION_ZCODE_MAP:
         zcode = REGION_ZCODE_MAP[t]
@@ -320,7 +343,6 @@ def search_chargers(keyword: str) -> list[dict]:
                 if len(matched) >= 10:
                     break
 
-    # 1) 단일 ID 검색이면 statId로 바로 조회
     if len(keywords) == 1 and len(keywords[0]) <= 10 and keywords[0].replace("-", "").isalnum():
         items, _ = fetch_charger_page(
             {"statId": keywords[0].upper()},
@@ -331,9 +353,8 @@ def search_chargers(keyword: str) -> list[dict]:
         )
         collect_from_items(items)
 
-    # 2) 지역(zcode) 또는 전체 페이지 조회 (빠른 응답을 위해 rows=5000, max_pages=2 기본값)
-    rows_per_page = max(1000, SEARCH_ROWS_PER_PAGE)
-    max_pages = max(1, SEARCH_MAX_PAGES)
+    rows_per_page = SEARCH_ROWS_PER_PAGE
+    max_pages = SEARCH_MAX_PAGES
     base_params: dict[str, str] = {"zcode": zcode} if zcode else {}
 
     if len(matched) < 10:
@@ -558,7 +579,10 @@ def process_telegram_updates(state: dict) -> bool:
                     handle_list_command(state, msg_chat_id)
             except Exception as exc:
                 print(f"[{now_kst_str()}] 명령({cmd}) 처리 중 오류: {type(exc).__name__}: {exc}")
-                send_telegram(f"⚠️ '{cmd}' 처리 중 일시 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.", chat_id=msg_chat_id)
+                try:
+                    send_telegram(f"⚠️ '{cmd}' 처리 중 일시 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.", chat_id=msg_chat_id)
+                except Exception as send_exc:
+                    print(f"[{now_kst_str()}] 오류 안내 발송 실패(무시): {send_exc}")
 
         elif "callback_query" in upd and isinstance(upd["callback_query"], dict):
             cq = upd["callback_query"]
@@ -613,7 +637,7 @@ def poll_targets_once(state: dict) -> bool:
         wanted_chgers = {normalize_chger_id(str(t["chgerId"])) for t in tgt_list if t.get("chgerId")}
 
         try:
-            items, _ = fetch_charger_page({"statId": stat_id}, page_no="1", num_of_rows="100", timeout=20, retries=3)
+            items, _ = fetch_charger_page({"statId": stat_id}, page_no="1", num_of_rows="100", timeout=20, retries=2)
         except Exception as exc:
             print(f"[{now_kst_str()}] [{stat_id}] 조회 실패(다음 주기에 재시도): {type(exc).__name__}: {exc}")
             continue
