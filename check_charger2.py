@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+from http.client import RemoteDisconnected
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -10,13 +12,23 @@ KST = timezone(timedelta(hours=9))
 API_KEY = os.environ.get("CHARGER_API_KEY", "").strip()
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-STATE_FILE = os.environ.get("STATE_FILE", "charger_state_tg.json").strip() or "charger_state_tg.json"
+STATE_FILE = os.environ.get("STATE_FILE", "charger2_state.json").strip() or "charger2_state.json"
 DEFAULT_TARGETS = os.environ.get("DEFAULT_TARGETS", "").strip()
 
 POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "30"))
 MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
+SEARCH_ROWS_PER_PAGE = int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))
+SEARCH_MAX_PAGES = int(os.environ.get("SEARCH_MAX_PAGES", "10"))
 
 BASE_URL = "https://apis.data.go.kr/B552584/EvCharger"
+RETRYABLE_EXCEPTIONS = (
+    RemoteDisconnected,
+    urllib.error.URLError,
+    urllib.error.HTTPError,
+    TimeoutError,
+    ConnectionError,
+    json.JSONDecodeError,
+)
 
 STATUS_LABELS = {
     "0": "알수없음",
@@ -49,6 +61,21 @@ def parse_target_token(token: str) -> tuple[str, str | None]:
 
 def format_target_key(stat_id: str, chger_id: str | None) -> str:
     return f"{stat_id}:{normalize_chger_id(chger_id)}" if chger_id else f"{stat_id}:ALL"
+
+
+def urlopen_with_retry(req: urllib.request.Request, timeout: int = 25, retries: int = 3, base_delay: float = 1.5) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except RETRYABLE_EXCEPTIONS as exc:
+            last_exc = exc
+            print(f"[{now_kst_str()}] 네트워크/API 요청 재시도 ({attempt}/{retries}): {type(exc).__name__}: {exc}")
+            if attempt < retries:
+                time.sleep(base_delay * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def load_state() -> dict:
@@ -97,20 +124,32 @@ def build_request_url(operation: str, params: dict[str, str]) -> str:
     return f"{BASE_URL}/{clean_op}?serviceKey={encoded_key}&{query_str}"
 
 
-def fetch_charger_items(params: dict[str, str]) -> list[dict]:
-    query = {"pageNo": "1", "numOfRows": "100", "dataType": "JSON", **params}
+def fetch_charger_page(params: dict[str, str], page_no: str = "1", num_of_rows: str = "100") -> tuple[list[dict], int]:
+    query = {"pageNo": page_no, "numOfRows": num_of_rows, "dataType": "JSON", **params}
     url = build_request_url("getChargerInfo", query)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Connection": "close"})
+    raw = urlopen_with_retry(req, timeout=25, retries=3, base_delay=1.5)
+    data = json.loads(raw.decode("utf-8"))
 
     if isinstance(data, dict) and data.get("OpenAPI_ServiceResponse"):
         raise RuntimeError(f"OpenAPI 오류 응답: {data['OpenAPI_ServiceResponse']}")
 
+    total_count = 0
+    if isinstance(data, dict):
+        try:
+            total_count = int(data.get("totalCount", 0) or 0)
+        except (TypeError, ValueError):
+            total_count = 0
+
     items = data.get("items", {}).get("item", []) if isinstance(data, dict) else []
     if isinstance(items, dict):
-        return [items]
-    return list(items or [])
+        return [items], total_count
+    return list(items or []), total_count
+
+
+def fetch_charger_items(params: dict[str, str], page_no: str = "1", num_of_rows: str = "100") -> list[dict]:
+    items, _ = fetch_charger_page(params, page_no=page_no, num_of_rows=num_of_rows)
+    return items
 
 
 def telegram_api(method: str, params: dict | None = None) -> dict:
@@ -119,8 +158,8 @@ def telegram_api(method: str, params: dict | None = None) -> dict:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     data = urllib.parse.urlencode(params or {}).encode("utf-8") if params else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    raw = urlopen_with_retry(req, timeout=20, retries=3, base_delay=1.0)
+    return json.loads(raw.decode("utf-8"))
 
 
 def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str | None = None) -> None:
@@ -134,8 +173,8 @@ def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str |
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     body = urllib.parse.urlencode(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        print(f"텔레그램 발송 완료 (상태코드: {resp.status})")
+    urlopen_with_retry(req, timeout=15, retries=3, base_delay=1.0)
+    print(f"[{now_kst_str()}] 텔레그램 발송 완료")
 
 
 def answer_callback(callback_query_id: str, text: str) -> None:
@@ -148,31 +187,64 @@ def search_chargers(keyword: str) -> list[dict]:
     clean_kw = keyword.strip()
     if not clean_kw:
         return []
-    # 공공데이터포털 getChargerInfo는 statId 검색을 직접 지원하므로 ID 형식이면 우선 조회
-    items: list[dict] = []
-    if len(clean_kw) <= 10 and clean_kw.replace("-", "").isalnum():
-        items = fetch_charger_items({"statId": clean_kw.upper()})
-    if not items:
-        items = fetch_charger_items({})
 
-    kw_lower = clean_kw.lower()
+    tokens = [tok.strip().lower() for tok in clean_kw.split() if tok.strip()]
     matched: list[dict] = []
-    for item in items:
-        stat_id = str(item.get("statId", "")).strip()
-        chger_id = normalize_chger_id(str(item.get("chgerId", "")).strip())
-        stat_nm = str(item.get("statNm", "")).strip()
-        addr = str(item.get("addr", "")).strip()
-        stat_code = str(item.get("stat", "")).strip()
-        if kw_lower in stat_id.lower() or kw_lower in stat_nm.lower() or kw_lower in addr.lower():
-            matched.append({
-                "statId": stat_id,
-                "chgerId": chger_id,
-                "statNm": stat_nm or stat_id,
-                "addr": addr,
-                "stat": stat_code,
-            })
-        if len(matched) >= 10:
-            break
+    seen_keys: set[str] = set()
+
+    def matches_all_tokens(item: dict) -> bool:
+        haystack = " ".join([
+            str(item.get("statId", "")),
+            str(item.get("statNm", "")),
+            str(item.get("addr", "")),
+            str(item.get("busiNm", "")),
+            str(item.get("location", "")),
+        ]).lower()
+        return all(tok in haystack for tok in tokens)
+
+    def collect_from_items(items: list[dict]) -> None:
+        for item in items:
+            stat_id = str(item.get("statId", "")).strip()
+            chger_id = normalize_chger_id(str(item.get("chgerId", "")).strip())
+            stat_nm = str(item.get("statNm", "")).strip()
+            busi_nm = str(item.get("busiNm", "")).strip()
+            addr = str(item.get("addr", "")).strip()
+            stat_code = str(item.get("stat", "")).strip()
+            key = f"{stat_id}:{chger_id}"
+            if key in seen_keys:
+                continue
+            if matches_all_tokens(item):
+                seen_keys.add(key)
+                matched.append({
+                    "statId": stat_id,
+                    "chgerId": chger_id,
+                    "statNm": stat_nm or stat_id,
+                    "busiNm": busi_nm,
+                    "addr": addr,
+                    "stat": stat_code,
+                })
+                if len(matched) >= 10:
+                    break
+
+    # 1) 단일 단어 ID 형태면 statId로 우선 조회
+    if len(tokens) == 1 and len(clean_kw) <= 10 and clean_kw.replace("-", "").isalnum():
+        items, _ = fetch_charger_page({"statId": clean_kw.upper()}, page_no="1", num_of_rows="100")
+        collect_from_items(items)
+
+    # 2) 다중 키워드(예: 둔산동 차지비) 또는 이름/주소/사업자명 검색: 1000건 단위로 여러 페이지 순회
+    rows_per_page = max(1000, SEARCH_ROWS_PER_PAGE)
+    max_pages = max(1, SEARCH_MAX_PAGES)
+    if len(matched) < 10:
+        for page in range(1, max_pages + 1):
+            items, total_count = fetch_charger_page({}, page_no=str(page), num_of_rows=str(rows_per_page))
+            if not items:
+                break
+            collect_from_items(items)
+            if len(matched) >= 10:
+                break
+            if total_count > 0 and page * rows_per_page >= total_count:
+                break
+
     return matched
 
 
@@ -239,14 +311,42 @@ def remove_targets_by_tokens(state: dict, tokens: list[str]) -> list[str]:
     return removed_labels
 
 
+def handle_help_command(chat_id: str) -> None:
+    help_text = (
+        f"📖 전기차 충전소 실시간 감시 봇 사용법 ({now_kst_str()})\n\n"
+        "1️⃣ 충전소 검색 (공백으로 여러 조건 조합 가능)\n"
+        "• /find 키워드1 키워드2 ...\n"
+        "  - 충전소명, 주소, 사업자명 또는 충전소 ID를 모두 만족하는 항목을 검색합니다.\n"
+        "  - 예: /find 둔산동 차지비  또는  /find 강남역  또는  /find PI700256\n\n"
+        "2️⃣ 감시 대상 추가\n"
+        "• /add 번호 또는 충전소ID:충전기번호\n"
+        "  - 직전 /find 검색 결과 번호 또는 직접 ID를 입력해 추가합니다.\n"
+        "  - 예: /add 1,2  또는  /add PI700256:02\n"
+        "  - 검색 결과 아래의 [➕ 추가] 버튼을 눌러도 바로 등록됩니다.\n\n"
+        "3️⃣ 감시 목록 확인\n"
+        "• /list\n"
+        "  - 현재 감시 중인 충전기 목록과 최근 확인 상태를 보여줍니다.\n\n"
+        "4️⃣ 감시 대상 해제\n"
+        "• /del 번호 또는 충전소ID:충전기번호\n"
+        "  - /list 목록 번호 또는 직접 ID로 감시에서 제외합니다.\n"
+        "  - 예: /del 1  또는  /del PI700256:02\n"
+        "  - /list 아래의 [❌ 해제] 버튼을 눌러도 바로 해제됩니다.\n\n"
+        "5️⃣ 도움말 다시 보기\n"
+        "• /help\n"
+        "  - 이 사용법 안내를 다시 표시합니다.\n\n"
+        "ℹ️ 참고: 명령어 응답은 워크플로우가 실행 중일 때(30초 주기 루프) 처리됩니다."
+    )
+    send_telegram(help_text, chat_id=chat_id)
+
+
 def handle_find_command(state: dict, query: str, chat_id: str) -> None:
     if not query.strip():
-        send_telegram("사용법: /find [지역] 충전소명\n예: /find 강남역", chat_id=chat_id)
+        send_telegram("사용법: /find [동/지역] [충전소명/사업자명]\n예: /find 둔산동 차지비", chat_id=chat_id)
         return
     results = search_chargers(query)
     state["last_search"] = results
     if not results:
-        send_telegram(f"🔍 '{query}' 검색 결과가 없습니다.", chat_id=chat_id)
+        send_telegram(f"🔍 '{query}' 검색 결과가 없습니다. (충전소 ID나 다른 지역/사업자명으로 다시 시도해 보세요.)", chat_id=chat_id)
         return
 
     lines = [f"🔍 '{query}' 검색 결과 ({now_kst_str()})"]
@@ -254,8 +354,9 @@ def handle_find_command(state: dict, query: str, chat_id: str) -> None:
     for idx, item in enumerate(results, start=1):
         stat_label = STATUS_LABELS.get(item["stat"], item["stat"] or "없음")
         key = f"{item['statId']}:{item['chgerId']}"
+        busi_part = f" | {item['busiNm']}" if item.get("busiNm") else ""
         lines.append(
-            f"{idx}. {item['statNm']} [{key}]\n"
+            f"{idx}. {item['statNm']} [{key}]{busi_part}\n"
             f"   - 상태: {item['stat']}({stat_label}) | {item['addr']}"
         )
         buttons.append([{
@@ -263,14 +364,14 @@ def handle_find_command(state: dict, query: str, chat_id: str) -> None:
             "callback_data": f"add:{idx}",
         }])
 
-    lines.append("\n버튼을 누르거나 `/add 1,2` 형식으로 감시 대상을 추가하세요.")
+    lines.append("\n버튼을 누르거나 /add 1,2 형식으로 감시 대상을 추가하세요.")
     send_telegram("\n".join(lines), reply_markup={"inline_keyboard": buttons}, chat_id=chat_id)
 
 
 def handle_list_command(state: dict, chat_id: str) -> None:
     targets = state["targets"]
     if not targets:
-        send_telegram(f"📋 현재 감시 중인 충전소가 없습니다. ({now_kst_str()})\n`/find 키워드`로 검색 후 추가해 보세요.", chat_id=chat_id)
+        send_telegram(f"📋 현재 감시 중인 충전소가 없습니다. ({now_kst_str()})\n/find 키워드로 검색 후 추가해 보세요.", chat_id=chat_id)
         return
 
     lines = [f"📋 현재 감시 목록 ({len(targets)}건) - {now_kst_str()}"]
@@ -319,27 +420,33 @@ def process_telegram_updates(state: dict) -> bool:
             cmd = parts[0].split("@")[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
 
-            if cmd == "/find":
-                handle_find_command(state, arg, msg_chat_id)
-                state_changed = True
-            elif cmd == "/add":
-                tokens = [x.strip() for x in arg.replace(" ", ",").split(",") if x.strip()]
-                added = add_targets_by_tokens(state, tokens)
-                if added:
-                    send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=msg_chat_id)
+            try:
+                if cmd in ("/help", "/start"):
+                    handle_help_command(msg_chat_id)
+                elif cmd == "/find":
+                    handle_find_command(state, arg, msg_chat_id)
                     state_changed = True
-                else:
-                    send_telegram("추가할 대상을 찾지 못했습니다. `/find` 후 `/add 1` 또는 `/add 충전소ID:01`로 입력하세요.", chat_id=msg_chat_id)
-            elif cmd == "/del":
-                tokens = [x.strip() for x in arg.replace(" ", ",").split(",") if x.strip()]
-                removed = remove_targets_by_tokens(state, tokens)
-                if removed:
-                    send_telegram(f"🗑️ 감시 대상 해제 ({now_kst_str()}):\n- " + "\n- ".join(removed), chat_id=msg_chat_id)
-                    state_changed = True
-                else:
-                    send_telegram("해제할 대상을 찾지 못했습니다. `/list` 번호 또는 `충전소ID:01`을 확인해 주세요.", chat_id=msg_chat_id)
-            elif cmd == "/list":
-                handle_list_command(state, msg_chat_id)
+                elif cmd == "/add":
+                    tokens = [x.strip() for x in arg.replace(" ", ",").split(",") if x.strip()]
+                    added = add_targets_by_tokens(state, tokens)
+                    if added:
+                        send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=msg_chat_id)
+                        state_changed = True
+                    else:
+                        send_telegram("추가할 대상을 찾지 못했습니다. /find 후 /add 1 또는 /add 충전소ID:01로 입력하세요.", chat_id=msg_chat_id)
+                elif cmd == "/del":
+                    tokens = [x.strip() for x in arg.replace(" ", ",").split(",") if x.strip()]
+                    removed = remove_targets_by_tokens(state, tokens)
+                    if removed:
+                        send_telegram(f"🗑️ 감시 대상 해제 ({now_kst_str()}):\n- " + "\n- ".join(removed), chat_id=msg_chat_id)
+                        state_changed = True
+                    else:
+                        send_telegram("해제할 대상을 찾지 못했습니다. /list 번호 또는 충전소ID:01을 확인해 주세요.", chat_id=msg_chat_id)
+                elif cmd == "/list":
+                    handle_list_command(state, msg_chat_id)
+            except Exception as exc:
+                print(f"[{now_kst_str()}] 명령({cmd}) 처리 중 오류: {type(exc).__name__}: {exc}")
+                send_telegram(f"⚠️ '{cmd}' 처리 중 일시 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.", chat_id=msg_chat_id)
 
         elif "callback_query" in upd and isinstance(upd["callback_query"], dict):
             cq = upd["callback_query"]
@@ -351,22 +458,26 @@ def process_telegram_updates(state: dict) -> bool:
             data_str = str(cq.get("data", "")).strip()
             if ":" in data_str:
                 action, raw_val = data_str.split(":", 1)
-                if action == "add":
-                    added = add_targets_by_tokens(state, [raw_val])
-                    if added:
-                        answer_callback(cq_id, "감시 대상에 추가했습니다.")
-                        send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=cq_chat_id)
-                        state_changed = True
-                    else:
-                        answer_callback(cq_id, "추가할 항목을 찾지 못했습니다.")
-                elif action == "del":
-                    removed = remove_targets_by_tokens(state, [raw_val])
-                    if removed:
-                        answer_callback(cq_id, "감시 대상에서 해제했습니다.")
-                        send_telegram(f"🗑️ 감시 대상 해제 ({now_kst_str()}):\n- " + "\n- ".join(removed), chat_id=cq_chat_id)
-                        state_changed = True
-                    else:
-                        answer_callback(cq_id, "해제할 항목을 찾지 못했습니다.")
+                try:
+                    if action == "add":
+                        added = add_targets_by_tokens(state, [raw_val])
+                        if added:
+                            answer_callback(cq_id, "감시 대상에 추가했습니다.")
+                            send_telegram(f"✅ 감시 대상 추가 ({now_kst_str()}):\n- " + "\n- ".join(added), chat_id=cq_chat_id)
+                            state_changed = True
+                        else:
+                            answer_callback(cq_id, "추가할 항목을 찾지 못했습니다.")
+                    elif action == "del":
+                        removed = remove_targets_by_tokens(state, [raw_val])
+                        if removed:
+                            answer_callback(cq_id, "감시 대상에서 해제했습니다.")
+                            send_telegram(f"🗑️ 감시 대상 해제 ({now_kst_str()}):\n- " + "\n- ".join(removed), chat_id=cq_chat_id)
+                            state_changed = True
+                        else:
+                            answer_callback(cq_id, "해제할 항목을 찾지 못했습니다.")
+                except Exception as exc:
+                    print(f"[{now_kst_str()}] 버튼({action}) 처리 중 오류: {type(exc).__name__}: {exc}")
+                    answer_callback(cq_id, "일시 오류로 처리하지 못했습니다.")
 
     return state_changed
 
@@ -389,7 +500,12 @@ def poll_targets_once(state: dict) -> bool:
         watch_all = any(not t.get("chgerId") for t in tgt_list)
         wanted_chgers = {normalize_chger_id(str(t["chgerId"])) for t in tgt_list if t.get("chgerId")}
 
-        items = fetch_charger_items({"statId": stat_id})
+        try:
+            items, _ = fetch_charger_page({"statId": stat_id}, page_no="1", num_of_rows="100")
+        except Exception as exc:
+            print(f"[{now_kst_str()}] [{stat_id}] 조회 실패(다음 주기에 재시도): {type(exc).__name__}: {exc}")
+            continue
+
         for item in items:
             norm_chger = normalize_chger_id(str(item.get("chgerId", "")).strip())
             if not watch_all and norm_chger not in wanted_chgers:
@@ -440,7 +556,8 @@ def main() -> None:
     send_telegram(
         f"🚀 [프로젝트2] 충전소 실시간 감시 시작\n"
         f"- 시작 시각: {start_wall}\n"
-        f"- 감시 대상 수: {len(state['targets'])}건 | 루프 간격: {POLL_INTERVAL_SEC}초"
+        f"- 감시 대상 수: {len(state['targets'])}건 | 루프 간격: {POLL_INTERVAL_SEC}초\n"
+        f"- 도움말: /help"
     )
 
     try:
@@ -458,7 +575,6 @@ def main() -> None:
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
-        # 루프 종료 직전 한 번 더 텔레그램 명령 및 상태 저장
         if process_telegram_updates(state):
             save_state(state)
     except Exception as exc:
