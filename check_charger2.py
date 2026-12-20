@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
-from http.client import RemoteDisconnected
+from http.client import HTTPException
 import json
 import os
+import signal
 import time
 import urllib.error
 import urllib.parse
@@ -24,7 +25,7 @@ MAX_SEARCH_DISPLAY = 10
 
 BASE_URL = "https://apis.data.go.kr/B552584/EvCharger"
 RETRYABLE_EXCEPTIONS = (
-    RemoteDisconnected,
+    HTTPException,
     urllib.error.URLError,
     TimeoutError,
     ConnectionError,
@@ -90,6 +91,13 @@ STATUS_LABELS = {
     "9": "상태미확인",
 }
 
+MAX_PENDING_ALERTS = 20
+
+
+class ForcedStop(BaseException):
+    """GitHub Actions의 취소/시간 초과 등 외부에서 강제 종료 신호를 받았을 때 발생."""
+
+
 _SEARCH_CACHE: dict[str, tuple[float, tuple[list[dict], bool]]] = {}
 
 
@@ -115,11 +123,10 @@ def format_target_key(stat_id: str, chger_id: str | None) -> str:
 
 
 def is_retryable_error(exc: Exception) -> bool:
-    if isinstance(exc, RETRYABLE_EXCEPTIONS):
-        return True
+    # HTTPError는 URLError의 하위 클래스이므로 먼저 검사해야 4xx를 불필요하게 재시도하지 않음
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or exc.code >= 500
-    return False
+    return isinstance(exc, RETRYABLE_EXCEPTIONS)
 
 
 def urlopen_with_retry(
@@ -162,6 +169,9 @@ def load_state() -> dict:
             "statuses": {},
             "last_update_id": 0,
             "last_search": [],
+            "start_notified": False,
+            "pending_alerts": [],
+            "last_failure": "",
         }
 
     with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -175,12 +185,21 @@ def load_state() -> dict:
         "statuses": data.get("statuses") if isinstance(data.get("statuses"), dict) else {},
         "last_update_id": int(data.get("last_update_id", 0) or 0),
         "last_search": data.get("last_search") if isinstance(data.get("last_search"), list) else [],
+        # 최초 1회 안내를 이미 보냈는지 여부
+        "start_notified": bool(data.get("start_notified", False)),
+        # 발송에 실패해 다시 보내야 하는 상태 변경 알림
+        "pending_alerts": data.get("pending_alerts") if isinstance(data.get("pending_alerts"), list) else [],
+        # 같은 오류가 5분마다 반복될 때 안내를 한 번만 보내기 위한 기록
+        "last_failure": str(data.get("last_failure", "") or ""),
     }
 
 
 def save_state(state: dict) -> None:
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    # 저장 도중 강제 종료되어도 파일이 깨지지 않도록 임시 파일에 쓴 뒤 교체
+    tmp_path = f"{STATE_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, STATE_FILE)
 
 
 def build_request_url(operation: str, params: dict[str, str]) -> str:
@@ -242,7 +261,13 @@ def telegram_api(method: str, params: dict | None = None, retries: int = 2) -> d
     return json.loads(raw.decode("utf-8"))
 
 
-def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str | None = None) -> None:
+def send_telegram(
+    message: str,
+    reply_markup: dict | None = None,
+    chat_id: str | None = None,
+    timeout: int = 15,
+    retries: int = 2,
+) -> None:
     target_chat = (chat_id or CHAT_ID).strip()
     if not BOT_TOKEN or not target_chat:
         print("텔레그램 설정이 없어 발송을 건너뜁니다.")
@@ -254,7 +279,7 @@ def send_telegram(message: str, reply_markup: dict | None = None, chat_id: str |
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     body = urllib.parse.urlencode(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
-    urlopen_with_retry(req, timeout=15, retries=2, base_delay=0.8)
+    urlopen_with_retry(req, timeout=timeout, retries=retries, base_delay=0.8)
     print(f"[{now_kst_str()}] 텔레그램 발송 완료")
 
 
@@ -645,7 +670,22 @@ def process_telegram_updates(state: dict) -> bool:
     return state_changed
 
 
-def poll_targets_once(state: dict) -> bool:
+def flush_pending_alerts(state: dict) -> bool:
+    """대기 중인 상태 변경 알림을 발송. 실패하면 남겨 두었다가 다음 주기에 다시 시도."""
+    pending = state["pending_alerts"]
+    if not pending:
+        return False
+    try:
+        send_telegram("\n\n".join(pending))
+    except Exception as exc:
+        print(f"[{now_kst_str()}] 상태 변경 알림 발송 실패(다음 주기에 재시도): {type(exc).__name__}: {exc}")
+        state["pending_alerts"] = pending[-MAX_PENDING_ALERTS:]
+        return False
+    state["pending_alerts"] = []
+    return True
+
+
+def poll_targets_once(state: dict, deadline: float | None = None) -> bool:
     targets = state["targets"]
     if not targets:
         return False
@@ -657,9 +697,12 @@ def poll_targets_once(state: dict) -> bool:
             grouped.setdefault(stat_id, []).append(tgt)
 
     changed = False
-    alerts: list[str] = []
 
     for stat_id, tgt_list in grouped.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"[{now_kst_str()}] 실행 시간이 끝나 남은 충전소는 다음 회차에 확인합니다.")
+            break
+
         watch_all = any(not t.get("chgerId") for t in tgt_list)
         wanted_chgers = {normalize_chger_id(str(t["chgerId"])) for t in tgt_list if t.get("chgerId")}
 
@@ -693,67 +736,119 @@ def poll_targets_once(state: dict) -> bool:
                 state["statuses"][key] = curr_stat
                 changed = True
                 if prev_stat is not None:
-                    alerts.append(
+                    state["pending_alerts"].append(
                         f"🔄 충전기 상태 변경 ({now_kst_str()})\n"
                         f"- 충전소: {stat_nm}\n"
                         f"- 충전기: {norm_chger} ({key})\n"
                         f"- 상태: {prev_stat}({prev_label}) → {curr_stat}({curr_label})"
                     )
 
-    if alerts:
-        send_telegram("\n\n".join(alerts))
-
     return changed
 
 
+def handle_stop_signal(signum: int, _frame: object) -> None:
+    # 안내 발송 중에 후속 신호로 다시 끊기지 않도록 이후 신호는 무시
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise ForcedStop(signal.Signals(signum).name)
+
+
+def notify_first_start(state: dict) -> None:
+    """맨 처음 실행할 때 한 번만 시작 안내를 발송."""
+    if state["start_notified"]:
+        return
+    try:
+        send_telegram(
+            f"🚀 [프로젝트2] 충전소 실시간 감시 시작\n"
+            f"- 시작 시각: {now_kst_str()}\n"
+            f"- 감시 대상 수: {len(state['targets'])}건 | 확인 간격: {POLL_INTERVAL_SEC}초\n"
+            f"- 이후에는 충전기 상태가 바뀔 때만 알려드립니다.\n"
+            f"- 도움말: /help"
+        )
+    except Exception as exc:
+        print(f"[{now_kst_str()}] 시작 안내 발송 실패(다음 회차에 재시도): {type(exc).__name__}: {exc}")
+        return
+    state["start_notified"] = True
+    save_state(state)
+
+
+def notify_abort(reason: str) -> bool:
+    """비정상 종료 안내. 강제 종료 시 남은 시간이 몇 초뿐이라 짧게 한 번만 시도."""
+    try:
+        send_telegram(
+            f"⛔ [프로젝트2] 감시를 더 이상 수행하지 않고 종료합니다.\n"
+            f"- 사유: {reason}\n"
+            f"- 종료 시각: {now_kst_str()}\n"
+            f"- 다음 예약 실행이 정상적으로 시작되면 감시가 자동으로 재개됩니다.",
+            timeout=5,
+            retries=1,
+        )
+        return True
+    except Exception as exc:
+        print(f"[{now_kst_str()}] 종료 안내 발송 실패: {type(exc).__name__}: {exc}")
+        return False
+
+
+def check_telegram(state: dict) -> bool:
+    """텔레그램 명령 확인. 일시적인 통신 오류로 감시 전체가 멈추지 않게 함."""
+    try:
+        return process_telegram_updates(state)
+    except RETRYABLE_EXCEPTIONS as exc:
+        print(f"[{now_kst_str()}] 텔레그램 명령 확인 실패(다음 주기에 재시도): {type(exc).__name__}: {exc}")
+        return False
+
+
+def run_loop(state: dict) -> None:
+    deadline = time.monotonic() + MAX_RUNTIME_SEC
+    while True:
+        updated_tg = check_telegram(state)
+        updated_poll = poll_targets_once(state, deadline)
+        if updated_tg or updated_poll:
+            save_state(state)
+        if flush_pending_alerts(state):
+            save_state(state)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_INTERVAL_SEC, remaining))
+
+    check_telegram(state)
+
+
 def main() -> None:
-    if not API_KEY:
-        send_telegram(f"⚠️ [프로젝트2] 시작 실패 ({now_kst_str()}): CHARGER_API_KEY 환경변수가 비어 있습니다.")
-        raise RuntimeError("CHARGER_API_KEY 환경변수가 비어 있습니다.")
+    signal.signal(signal.SIGINT, handle_stop_signal)
+    signal.signal(signal.SIGTERM, handle_stop_signal)
 
-    start_wall = now_kst_str()
     start_mono = time.monotonic()
-    run_status = "정상 종료"
-
-    state = load_state()
-    send_telegram(
-        f"🚀 [프로젝트2] 충전소 실시간 감시 시작\n"
-        f"- 시작 시각: {start_wall}\n"
-        f"- 감시 대상 수: {len(state['targets'])}건 | 루프 간격: {POLL_INTERVAL_SEC}초\n"
-        f"- 도움말: /help"
-    )
+    print(f"[{now_kst_str()}] 감시 회차 시작")
+    state: dict | None = None
 
     try:
-        while True:
-            updated_tg = process_telegram_updates(state)
-            updated_poll = poll_targets_once(state)
-            if updated_tg or updated_poll:
-                save_state(state)
-
-            elapsed = time.monotonic() - start_mono
-            if elapsed >= MAX_RUNTIME_SEC:
-                break
-
-            sleep_for = min(POLL_INTERVAL_SEC, max(0.0, MAX_RUNTIME_SEC - (time.monotonic() - start_mono)))
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-
-        if process_telegram_updates(state):
-            save_state(state)
-    except Exception as exc:
-        run_status = f"오류 종료 ({type(exc).__name__}: {exc})"
-        raise
-    finally:
+        state = load_state()
+        if not API_KEY:
+            raise RuntimeError("CHARGER_API_KEY 환경변수가 비어 있습니다.")
+        notify_first_start(state)
+        run_loop(state)
+        state["last_failure"] = ""
         save_state(state)
-        elapsed_sec = round(time.monotonic() - start_mono, 1)
-        end_wall = now_kst_str()
-        send_telegram(
-            f"⏹️ [프로젝트2] 이번 감시 회차 완료\n"
-            f"- 상태: {run_status}\n"
-            f"- 완료 시각: {end_wall}\n"
-            f"- 이번 실행 시간: {elapsed_sec}초\n"
-            f"- 안내: 반복 실행(스케줄/루프) 설정에 따라 다음 회차에서 이어집니다."
-        )
+        print(f"[{now_kst_str()}] 감시 회차 정상 종료 ({round(time.monotonic() - start_mono, 1)}초)")
+    except ForcedStop as exc:
+        print(f"[{now_kst_str()}] 강제 종료 신호 수신: {exc}")
+        if state is not None:
+            save_state(state)
+        notify_abort("강제 종료 (실행 취소 또는 시간 초과)")
+        raise SystemExit(1)
+    except Exception as exc:
+        reason = f"오류 발생 ({type(exc).__name__}: {str(exc)[:300]})"
+        if state is None:
+            notify_abort(reason)
+        else:
+            # 같은 오류가 회차마다 반복되면 처음 한 번만 안내 (정상 종료되면 초기화)
+            if state["last_failure"] != reason and notify_abort(reason):
+                state["last_failure"] = reason
+            save_state(state)
+        raise
 
 
 if __name__ == "__main__":
