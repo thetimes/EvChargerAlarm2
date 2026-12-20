@@ -1,7 +1,9 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
 import os
+import re
 import signal
 import time
 import urllib.error
@@ -19,7 +21,10 @@ DEFAULT_TARGETS = os.environ.get("DEFAULT_TARGETS", "").strip()
 POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "30"))
 MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
 SEARCH_ROWS_PER_PAGE = min(1000, max(100, int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))))
-SEARCH_MAX_PAGES = max(1, min(10, int(os.environ.get("SEARCH_MAX_PAGES", "5"))))
+SEARCH_MAX_ROWS_PER_PAGE = 4000
+SEARCH_MIN_ROWS_PER_PAGE = 125
+SEARCH_MAX_CALLS = max(1, min(50, int(os.environ.get("SEARCH_MAX_CALLS", "20"))))
+SEARCH_TIME_BUDGET_SEC = float(os.environ.get("SEARCH_TIME_BUDGET_SEC", "90"))
 SEARCH_CACHE_TTL_SEC = float(os.environ.get("SEARCH_CACHE_TTL_SEC", "300"))
 MAX_SEARCH_DISPLAY = 10
 
@@ -80,6 +85,9 @@ REGION_ZCODE_MAP = {
     "제주특별자치도": "50",
 }
 
+# 특별자치도 전환으로 바뀐 시도 코드. 기존 코드로 결과가 없으면 새 코드로 다시 조회
+ALTERNATE_ZCODES = {"42": "51", "45": "52"}
+
 STATUS_LABELS = {
     "0": "알수없음",
     "1": "통신이상",
@@ -98,7 +106,19 @@ class ForcedStop(BaseException):
     """GitHub Actions의 취소/시간 초과 등 외부에서 강제 종료 신호를 받았을 때 발생."""
 
 
-_SEARCH_CACHE: dict[str, tuple[float, tuple[list[dict], bool]]] = {}
+class ApiError(RuntimeError):
+    """충전소 API 오류. user_msg는 텔레그램에 그대로 보여줄 설명."""
+
+    def __init__(self, user_msg: str, detail: str = "", can_shrink: bool = False) -> None:
+        super().__init__(f"{user_msg} | {detail}" if detail else user_msg)
+        self.user_msg = user_msg
+        # 한 번에 받는 양을 줄이면 성공할 가능성이 있는 오류인지 여부
+        self.can_shrink = can_shrink
+
+
+_SEARCH_CACHE: dict[str, tuple[float, tuple[list[dict], bool, str]]] = {}
+# 이 시각 이후에는 오래 걸리는 검색을 하지 않음 (GitHub 단계 시간 제한 초과 방지)
+_run_hard_deadline: float | None = None
 
 
 def now_kst_str() -> str:
@@ -209,6 +229,43 @@ def build_request_url(operation: str, params: dict[str, str]) -> str:
     return f"{BASE_URL}/{clean_op}?serviceKey={encoded_key}&{query_str}"
 
 
+def make_gateway_error(code: str, detail: str) -> ApiError:
+    """공공데이터포털 오류 코드를 알아보기 쉬운 설명으로 변환."""
+    if code == "22":
+        return ApiError("충전소 API의 하루 조회 한도를 초과했습니다. 내일 다시 시도하거나 공공데이터포털에서 트래픽 증설을 신청하세요. (코드 22)", detail)
+    if code == "23":
+        return ApiError("짧은 시간에 조회가 너무 많았습니다. 잠시 후 다시 시도하세요. (코드 23)", detail)
+    if code in ("20", "30", "31", "32"):
+        return ApiError(f"충전소 API 인증키 문제입니다. 활용신청 승인, 인증키 값, 사용 기한을 확인하세요. (코드 {code})", detail)
+    if code == "29":
+        return ApiError("충전소 API가 GitHub 서버의 IP를 차단했습니다. (코드 29)", detail)
+    return ApiError(f"충전소 API가 오류를 보냈습니다. (코드 {code or '없음'})", detail, can_shrink=True)
+
+
+def parse_api_response(raw: bytes) -> dict:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if text.startswith("<"):
+        found = re.search(r"<(?:returnReasonCode|resultCode)>\s*(\w+)", text)
+        raise make_gateway_error(found.group(1) if found else "", text[:300])
+    try:
+        # strict=False: 주소 등에 줄바꿈/탭 문자가 그대로 들어 있어도 허용
+        data = json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        try:
+            data = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", text), strict=False)
+        except json.JSONDecodeError as exc:
+            if "quota" in text[:300].lower():
+                raise make_gateway_error("22", text[:300]) from exc
+            raise ApiError("충전소 API가 읽을 수 없는 응답을 보냈습니다.", f"{exc} | {text[:200]!r}", can_shrink=True) from exc
+    if not isinstance(data, dict):
+        raise ApiError("충전소 API가 예상과 다른 형식으로 응답했습니다.", text[:200], can_shrink=True)
+    if data.get("OpenAPI_ServiceResponse"):
+        detail = json.dumps(data["OpenAPI_ServiceResponse"], ensure_ascii=False)
+        found = re.search(r'"returnReasonCode"\s*:\s*"?(\w+)', detail)
+        raise make_gateway_error(found.group(1) if found else "", detail[:300])
+    return data
+
+
 def fetch_charger_page(
     params: dict[str, str],
     page_no: str = "1",
@@ -217,7 +274,7 @@ def fetch_charger_page(
     retries: int = 2,
 ) -> tuple[list[dict], int]:
     safe_page = str(max(1, int(str(page_no).strip() or "1")))
-    safe_rows = str(max(1, min(9999, int(str(num_of_rows).strip() or "100"))))
+    safe_rows = str(max(10, min(9999, int(str(num_of_rows).strip() or "100"))))
     clean_params = {k: str(v).strip() for k, v in params.items() if v is not None and str(v).strip() != ""}
 
     query = {"pageNo": safe_page, "numOfRows": safe_rows, "dataType": "JSON", **clean_params}
@@ -232,23 +289,46 @@ def fetch_charger_page(
             err_body = exc.read().decode("utf-8", errors="replace")[:300]
         except Exception:
             pass
-        raise RuntimeError(f"getChargerInfo HTTP {exc.code} ({exc.reason}) | body={err_body} | params={query}") from exc
+        detail = f"HTTP {exc.code} ({exc.reason}) | body={err_body} | params={query}"
+        if exc.code == 429:
+            raise ApiError("충전소 API의 조회 한도를 초과했습니다. 하루 조회 한도를 확인하세요. (HTTP 429)", detail) from exc
+        if exc.code in (401, 403):
+            raise ApiError(f"충전소 API가 접근을 거부했습니다. 인증키와 활용신청 승인을 확인하세요. (HTTP {exc.code})", detail) from exc
+        raise ApiError(f"충전소 API 서버 오류입니다. (HTTP {exc.code})", detail, can_shrink=exc.code >= 500) from exc
+    except RETRYABLE_EXCEPTIONS as exc:
+        raise ApiError(
+            "충전소 API가 제시간에 응답하지 않았습니다.",
+            f"{type(exc).__name__}: {exc} | params={query}",
+            can_shrink=True,
+        ) from exc
 
-    data = json.loads(raw.decode("utf-8"))
-    if isinstance(data, dict) and data.get("OpenAPI_ServiceResponse"):
-        raise RuntimeError(f"OpenAPI 오류 응답: {data['OpenAPI_ServiceResponse']}")
+    data = parse_api_response(raw)
+    try:
+        total_count = int(data.get("totalCount", 0) or 0)
+    except (TypeError, ValueError):
+        total_count = 0
 
-    total_count = 0
-    if isinstance(data, dict):
-        try:
-            total_count = int(data.get("totalCount", 0) or 0)
-        except (TypeError, ValueError):
-            total_count = 0
-
-    items = data.get("items", {}).get("item", []) if isinstance(data, dict) else []
+    # 결과가 없을 때 items가 "" 또는 null로 오는 경우도 처리
+    container = data.get("items")
+    items = container.get("item") if isinstance(container, dict) else container
     if isinstance(items, dict):
-        return [items], total_count
-    return list(items or []), total_count
+        items = [items]
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+    result_code = str(data.get("resultCode", "") or "").strip()
+    if not items and result_code not in ("", "0", "00", "03"):
+        raise make_gateway_error(result_code, str(data.get("resultMsg", "")))
+    return items, total_count
+
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, ApiError):
+        return exc.user_msg
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"텔레그램 발송 오류입니다. (HTTP {exc.code})"
+    if isinstance(exc, RETRYABLE_EXCEPTIONS):
+        return "통신이 원활하지 않습니다."
+    return f"프로그램 내부 오류입니다. ({type(exc).__name__})"
 
 
 def telegram_api(method: str, params: dict | None = None, retries: int = 2, timeout: int = 15) -> dict:
@@ -315,21 +395,82 @@ def extract_zcode_and_keywords(raw_query: str) -> tuple[str | None, list[str], s
     for part in parts:
         mapped_zcode, norm_tok = normalize_region_token(part)
         if mapped_zcode and not zcode:
+            # 지역은 API가 걸러 주므로 키워드에서 제외 ('충남'과 주소의 '충청남도'처럼 표기가 달라 누락되는 것 방지)
             zcode = mapped_zcode
+            continue
         if norm_tok and norm_tok not in keywords:
             keywords.append(norm_tok)
-
-    if not keywords and parts:
-        keywords = parts
 
     canonical_key = f"zcode={zcode or 'ALL'}|kw={'+'.join(sorted(keywords))}"
     return zcode, keywords, canonical_key
 
 
-def search_chargers(keyword: str) -> tuple[list[dict], bool]:
+def scan_region(
+    zcode: str | None,
+    collect: Callable[[list[dict]], None],
+    is_enough: Callable[[], bool],
+) -> str:
+    """지역 전체를 나눠 받아 확인. 빠르면 받는 양을 늘리고, 실패하면 줄여서 다시 시도."""
+    time_limit = time.monotonic() + SEARCH_TIME_BUDGET_SEC
+    if _run_hard_deadline is not None:
+        time_limit = max(time.monotonic() + 20, min(time_limit, _run_hard_deadline))
+
+    rows = SEARCH_ROWS_PER_PAGE
+    offset = 0
+    total = 0
+    had_failure = False
+    last_error: ApiError | None = None
+
+    for _ in range(SEARCH_MAX_CALLS):
+        remaining = time_limit - time.monotonic()
+        if remaining < 3:
+            break
+        call_start = time.monotonic()
+        try:
+            items, count = fetch_charger_page(
+                {"zcode": zcode} if zcode else {},
+                page_no=str(offset // rows + 1),
+                num_of_rows=str(rows),
+                timeout=int(min(25, remaining)),
+                retries=1,
+            )
+        except ApiError as exc:
+            print(f"[{now_kst_str()}] 검색 조회 실패 (위치={offset}, 개수={rows}): {exc}")
+            last_error = exc
+            had_failure = True
+            if not exc.can_shrink or rows // 2 < SEARCH_MIN_ROWS_PER_PAGE:
+                break
+            rows //= 2
+            continue
+
+        last_error = None
+        if not items:
+            if offset == 0 and zcode in ALTERNATE_ZCODES:
+                zcode = ALTERNATE_ZCODES[zcode]
+                continue
+            return ""
+        total = max(total, count)
+        collect(items)
+        offset += rows
+        if is_enough() or (total > 0 and offset >= total) or (total == 0 and len(items) < rows):
+            return ""
+        # 빠르게 응답하면 다음에는 두 배로 받아 호출 횟수를 줄임
+        fast = time.monotonic() - call_start < 5
+        if fast and not had_failure and rows * 2 <= SEARCH_MAX_ROWS_PER_PAGE and offset % (rows * 2) == 0:
+            rows *= 2
+
+    if offset == 0:
+        raise last_error or ApiError("충전소 API가 제시간에 응답하지 않았습니다.")
+    total_text = f"전체 {total:,}건 중 " if total else ""
+    hint = "" if zcode else " 검색어에 시/도를 넣으면 더 정확합니다."
+    return f"⚠️ {total_text}{offset:,}건까지만 확인한 결과입니다.{hint}"
+
+
+def search_chargers(keyword: str) -> tuple[list[dict], bool, str]:
+    """(결과, 추가 결과 존재 여부, 일부만 확인했을 때의 안내문)을 반환."""
     clean_kw = keyword.strip()
     if not clean_kw:
-        return [], False
+        return [], False, ""
 
     t0 = time.monotonic()
     zcode, keywords, canonical_key = extract_zcode_and_keywords(clean_kw)
@@ -337,9 +478,9 @@ def search_chargers(keyword: str) -> tuple[list[dict], bool]:
     now_mono = time.monotonic()
     cached = _SEARCH_CACHE.get(canonical_key)
     if cached and (now_mono - cached[0]) <= SEARCH_CACHE_TTL_SEC:
-        cached_items, cached_has_more = cached[1]
+        cached_items, cached_has_more, cached_note = cached[1]
         print(f"[{now_kst_str()}] 검색 캐시 적중: '{clean_kw}' -> {canonical_key}")
-        return list(cached_items), cached_has_more
+        return list(cached_items), cached_has_more, cached_note
 
     matched: list[dict] = []
     seen_keys: set[str] = set()
@@ -374,44 +515,27 @@ def search_chargers(keyword: str) -> tuple[list[dict], bool]:
                     has_more = True
                     break
 
-    if len(keywords) == 1 and len(keywords[0]) <= 10 and keywords[0].replace("-", "").isalnum():
-        items, _ = fetch_charger_page(
-            {"statId": keywords[0].upper()},
-            page_no="1",
-            num_of_rows="100",
-            timeout=12,
-            retries=1,
-        )
+    partial_note = ""
+    # 충전소 ID로 보이면 (예: PI700256) 해당 충전소만 바로 조회
+    is_stat_id = (
+        zcode is None
+        and len(keywords) == 1
+        and re.fullmatch(r"[a-z0-9]{6,10}", keywords[0]) is not None
+        and any(c.isdigit() for c in keywords[0])
+    )
+    if is_stat_id:
+        items, _ = fetch_charger_page({"statId": keywords[0].upper()}, num_of_rows="100", timeout=20, retries=2)
         collect_from_items(items)
-
-    rows_per_page = SEARCH_ROWS_PER_PAGE
-    max_pages = SEARCH_MAX_PAGES
-    base_params: dict[str, str] = {"zcode": zcode} if zcode else {}
-
-    if not has_more:
-        for page in range(1, max_pages + 1):
-            items, total_count = fetch_charger_page(
-                base_params,
-                page_no=str(page),
-                num_of_rows=str(rows_per_page),
-                timeout=12,
-                retries=1,
-            )
-            if not items:
-                break
-            collect_from_items(items)
-            if has_more:
-                break
-            if total_count > 0 and page * rows_per_page >= total_count:
-                break
+    else:
+        partial_note = scan_region(zcode, collect_from_items, lambda: has_more)
 
     count_label = f"{len(matched)}건 이상" if has_more else f"{len(matched)}건"
     print(
         f"[{now_kst_str()}] 검색 완료 ('{clean_kw}' -> {canonical_key}, "
         f"결과={count_label}, 소요={round(time.monotonic() - t0, 2)}초)"
     )
-    _SEARCH_CACHE[canonical_key] = (time.monotonic(), (list(matched), has_more))
-    return matched, has_more
+    _SEARCH_CACHE[canonical_key] = (time.monotonic(), (list(matched), has_more, partial_note))
+    return matched, has_more, partial_note
 
 
 def add_targets_by_tokens(state: dict, tokens: list[str]) -> tuple[list[str], list[str]]:
@@ -513,16 +637,21 @@ def handle_find_command(state: dict, query: str, chat_id: str) -> None:
     if not query.strip():
         send_telegram("사용법: /find [시/도] [동/지역] [사업자명]\n예: /find 대전 둔산동 차지비", chat_id=chat_id)
         return
-    results, has_more = search_chargers(query)
+    send_telegram(f"🔍 '{query}' 검색 중입니다. 최대 1~2분 걸릴 수 있습니다.", chat_id=chat_id)
+    results, has_more, partial_note = search_chargers(query)
     state["last_search"] = results
     if not results:
-        send_telegram(f"🔍 '{query}' 검색 결과가 없습니다. (/find 대전 둔산동 처럼 범위를 넓혀 보세요.)", chat_id=chat_id)
+        no_result = f"🔍 '{query}' 검색 결과가 없습니다. (/find 대전 둔산동 처럼 범위를 넓혀 보세요.)"
+        send_telegram(f"{no_result}\n{partial_note}".strip(), chat_id=chat_id)
         return
 
     count_text = f"{len(results)}건 이상" if has_more else f"{len(results)}건"
     lines = [f"🔍 '{query}' 검색 결과 ({count_text}, 상위 {len(results)}건 표시) - {now_kst_str()}"]
     if has_more:
         lines.append("💡 검색 결과가 10건 이상 있습니다. 동·건물명·사업자명 등 키워드를 추가해 검색어를 구체화해 보세요.")
+
+    if partial_note:
+        lines.append(partial_note)
 
     buttons: list[list[dict]] = []
     for idx, item in enumerate(results, start=1):
@@ -631,7 +760,7 @@ def process_telegram_updates(state: dict, wait_sec: int = 0) -> bool:
             except Exception as exc:
                 print(f"[{now_kst_str()}] 명령({cmd}) 처리 중 오류: {type(exc).__name__}: {exc}")
                 try:
-                    send_telegram(f"⚠️ '{cmd}' 처리 중 일시 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.", chat_id=msg_chat_id)
+                    send_telegram(f"⚠️ '{cmd}' 명령을 처리하지 못했습니다.\n- 이유: {describe_error(exc)}", chat_id=msg_chat_id)
                 except Exception as send_exc:
                     print(f"[{now_kst_str()}] 오류 안내 발송 실패(무시): {send_exc}")
 
@@ -818,7 +947,9 @@ def wait_for_commands(state: dict, until: float) -> None:
 
 
 def run_loop(state: dict) -> None:
+    global _run_hard_deadline
     deadline = time.monotonic() + MAX_RUNTIME_SEC
+    _run_hard_deadline = deadline + 60
     # 실행이 교대되는 사이에 들어온 명령부터 처리
     if check_telegram(state):
         save_state(state)
