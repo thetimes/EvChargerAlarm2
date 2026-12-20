@@ -9,6 +9,9 @@
   "statuses": {
     "PI700256:02": "3"
   },
-  "last_update_id": 750557226,
-  "last_search": []
+  "last_update_id": 750557227,
+  "last_search": [],
+  "start_notified": true,
+  "pending_alerts": [],
+  "last_failure": ""
 }
