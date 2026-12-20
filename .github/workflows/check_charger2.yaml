@@ -1,8 +1,10 @@
 name: Interactive EV Charger Watch (30s Loop)
 
 on:
+  # 주 실행은 외부 cron(cron-job.org 등)이 workflow_dispatch로 5분마다 호출합니다.
+  # schedule은 외부 cron이 멈췄을 때를 위한 예비용입니다.
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "12,42 * * * *"
   workflow_dispatch:
     inputs:
       default_targets:
@@ -29,10 +31,14 @@ jobs:
       DEFAULT_TARGETS: ${{ github.event.inputs.default_targets || 'PI700256:02' }}
       POLL_INTERVAL_SEC: "30"
       MAX_RUNTIME_SEC: "270"
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 대기했다가 실행될 때도 직전 실행이 커밋한 최신 상태 파일을 받도록 브랜치로 지정
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,14 +46,26 @@ jobs:
           python-version: "3.11"
 
       - name: Run interactive charger watch
+        # MAX_RUNTIME_SEC(4분 30초)보다 여유 있게. 여기서 멈춰도 아래 커밋 단계는 실행됨
+        timeout-minutes: 7
         run: python check_charger2.py
 
       - name: Commit charger2_state.json
+        # 앞 단계가 오류로 끝나도, 그때까지 저장된 상태는 커밋
+        if: ${{ !cancelled() }}
         run: |
+          [ -f charger2_state.json ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add charger2_state.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update charger2_state.json"
-            git push
+          if git diff --staged --quiet; then
+            exit 0
           fi
+          git commit -m "chore: update charger2_state.json"
+          # 실행 중에 다른 커밋이 올라왔으면 합친 뒤 다시 push
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase --autostash
+            sleep 2
+          done
+          git push
