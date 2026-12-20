@@ -4,13 +4,28 @@
       "statId": "PI700256",
       "chgerId": "02",
       "statNm": "대전서구청 둔산3동행정복지센터"
+    },
+    {
+      "statId": "PI700255",
+      "chgerId": "02",
+      "statNm": "대전서구청 괴정동 행정복지센터"
     }
   ],
   "statuses": {
-    "PI700256:02": "3"
+    "PI700256:02": "3",
+    "PI700255:02": "2"
   },
-  "last_update_id": 750557235,
-  "last_search": [],
+  "last_update_id": 750557238,
+  "last_search": [
+    {
+      "statId": "PI700255",
+      "chgerId": "02",
+      "statNm": "대전서구청 괴정동 행정복지센터",
+      "busiNm": "GS차지비",
+      "addr": "대전광역시 서구 가장로 57",
+      "stat": "2"
+    }
+  ],
   "start_notified": true,
   "pending_alerts": [],
   "last_failure": ""
