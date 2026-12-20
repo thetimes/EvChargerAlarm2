@@ -48,11 +48,12 @@ jobs:
       - name: Run interactive charger watch
         # MAX_RUNTIME_SEC(4분 30초)보다 여유 있게. 여기서 멈춰도 아래 커밋 단계는 실행됨
         timeout-minutes: 7
-        run: python check_charger2.py
+        # exec: 취소/시간 초과 신호가 파이썬에 직접 전달되어 종료 안내를 보낼 수 있게 함
+        run: exec python check_charger2.py
 
       - name: Commit charger2_state.json
-        # 앞 단계가 오류로 끝나도, 그때까지 저장된 상태는 커밋
-        if: ${{ !cancelled() }}
+        # 앞 단계가 오류나 취소로 끝나도, 그때까지 저장된 상태는 커밋
+        if: ${{ always() }}
         run: |
           [ -f charger2_state.json ] || exit 0
           git config user.name "github-actions[bot]"
