@@ -251,13 +251,13 @@ def fetch_charger_page(
     return list(items or []), total_count
 
 
-def telegram_api(method: str, params: dict | None = None, retries: int = 2) -> dict:
+def telegram_api(method: str, params: dict | None = None, retries: int = 2, timeout: int = 15) -> dict:
     if not BOT_TOKEN:
         return {"ok": False, "result": []}
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     data = urllib.parse.urlencode(params or {}).encode("utf-8") if params else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
-    raw = urlopen_with_retry(req, timeout=15, retries=retries, base_delay=0.8)
+    raw = urlopen_with_retry(req, timeout=timeout, retries=retries, base_delay=0.8)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -504,7 +504,7 @@ def handle_help_command(chat_id: str) -> None:
         "5️⃣ 도움말 다시 보기\n"
         "• /help\n"
         "  - 이 사용법 안내를 다시 표시합니다.\n\n"
-        "ℹ️ 참고: 명령어 응답은 워크플로우가 실행 중일 때(30초 주기 루프) 처리됩니다."
+        "ℹ️ 참고: 명령어에는 보통 몇 초 안에 응답합니다. 5분마다 실행이 교대되는 동안에는 1분 정도 늦을 수 있습니다."
     )
     send_telegram(help_text, chat_id=chat_id)
 
@@ -566,10 +566,15 @@ def handle_list_command(state: dict, chat_id: str) -> None:
     send_telegram("\n".join(lines), reply_markup={"inline_keyboard": buttons}, chat_id=chat_id)
 
 
-def process_telegram_updates(state: dict) -> bool:
+def process_telegram_updates(state: dict, wait_sec: int = 0) -> bool:
     if not BOT_TOKEN:
         return False
-    res = telegram_api("getUpdates", {"offset": state["last_update_id"] + 1, "timeout": 0})
+    # wait_sec > 0이면 롱 폴링: 새 메시지가 오는 즉시, 없으면 wait_sec초 뒤에 응답이 돌아옴
+    res = telegram_api(
+        "getUpdates",
+        {"offset": state["last_update_id"] + 1, "timeout": wait_sec},
+        timeout=wait_sec + 15,
+    )
     updates = res.get("result") if isinstance(res, dict) else []
     if not isinstance(updates, list) or not updates:
         return False
@@ -789,29 +794,45 @@ def notify_abort(reason: str) -> bool:
         return False
 
 
-def check_telegram(state: dict) -> bool:
+def check_telegram(state: dict, wait_sec: int = 0) -> bool:
     """텔레그램 명령 확인. 일시적인 통신 오류로 감시 전체가 멈추지 않게 함."""
     try:
-        return process_telegram_updates(state)
+        return process_telegram_updates(state, wait_sec)
     except RETRYABLE_EXCEPTIONS as exc:
         print(f"[{now_kst_str()}] 텔레그램 명령 확인 실패(다음 주기에 재시도): {type(exc).__name__}: {exc}")
         return False
 
 
+def wait_for_commands(state: dict, until: float) -> None:
+    """다음 충전기 확인 시각까지 기다리면서, 그 사이 들어온 명령은 바로 처리."""
+    while (remaining := until - time.monotonic()) > 0:
+        if remaining < 1:
+            time.sleep(remaining)
+            return
+        started = time.monotonic()
+        if check_telegram(state, wait_sec=min(25, int(remaining))):
+            save_state(state)
+        elif time.monotonic() - started < 1:
+            # 통신 오류 등으로 바로 돌아온 경우 과도한 반복 호출 방지
+            time.sleep(min(3, max(0.0, until - time.monotonic())))
+
+
 def run_loop(state: dict) -> None:
     deadline = time.monotonic() + MAX_RUNTIME_SEC
+    # 실행이 교대되는 사이에 들어온 명령부터 처리
+    if check_telegram(state):
+        save_state(state)
+
     while True:
-        updated_tg = check_telegram(state)
-        updated_poll = poll_targets_once(state, deadline)
-        if updated_tg or updated_poll:
+        next_poll = min(deadline, time.monotonic() + POLL_INTERVAL_SEC)
+        if poll_targets_once(state, deadline):
             save_state(state)
         if flush_pending_alerts(state):
             save_state(state)
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        wait_for_commands(state, next_poll)
+        if time.monotonic() >= deadline:
             break
-        time.sleep(min(POLL_INTERVAL_SEC, remaining))
 
     check_telegram(state)
 
