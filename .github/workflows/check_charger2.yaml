@@ -22,7 +22,7 @@ permissions:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10      # 6 에서 10으로
     env:
       CHARGER_API_KEY: ${{ secrets.CHARGER_API_KEY }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -30,9 +30,10 @@ jobs:
       STATE_FILE: "charger2_state.json"
       DEFAULT_TARGETS: ${{ github.event.inputs.default_targets || 'PI700256:02' }}
       # 0이면 실행할 때마다 1회만 확인하고 종료. 예전처럼 30초 반복하려면 "270"
-      MAX_RUNTIME_SEC: "0"
       PYTHONUNBUFFERED: "1"
-
+      MAX_RUNTIME_SEC: "270"     # ← "0"에서 "270"으로
+      POLL_INTERVAL_SEC: "30"    # ← 이 줄 추가 (없으면 기본값 30)
+    
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
