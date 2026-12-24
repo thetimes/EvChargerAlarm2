@@ -19,7 +19,9 @@ STATE_FILE = os.environ.get("STATE_FILE", "charger2_state.json").strip() or "cha
 DEFAULT_TARGETS = os.environ.get("DEFAULT_TARGETS", "").strip()
 
 POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "30"))
-MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "270"))
+MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "0"))
+# 0 이하이면 반복하지 않고 1회만 확인 (워크플로를 외부 cron이 5분마다 실행하는 방식)
+RUN_ONCE = MAX_RUNTIME_SEC <= 0
 SEARCH_ROWS_PER_PAGE = min(1000, max(100, int(os.environ.get("SEARCH_ROWS_PER_PAGE", "1000"))))
 SEARCH_MAX_ROWS_PER_PAGE = 4000
 SEARCH_MIN_ROWS_PER_PAGE = 125
@@ -628,7 +630,11 @@ def handle_help_command(chat_id: str) -> None:
         "5️⃣ 도움말 다시 보기\n"
         "• /help\n"
         "  - 이 사용법 안내를 다시 표시합니다.\n\n"
-        "ℹ️ 참고: 명령어에는 보통 몇 초 안에 응답합니다. 5분마다 실행이 교대되는 동안에는 1분 정도 늦을 수 있습니다."
+        + (
+            "ℹ️ 참고: 명령어는 5분마다 실행될 때 처리되므로 응답까지 최대 5분 정도 걸릴 수 있습니다."
+            if RUN_ONCE
+            else "ℹ️ 참고: 명령어에는 보통 몇 초 안에 응답합니다. 5분마다 실행이 교대되는 동안에는 1분 정도 늦을 수 있습니다."
+        )
     )
     send_telegram(help_text, chat_id=chat_id)
 
@@ -895,7 +901,7 @@ def notify_first_start(state: dict) -> None:
         send_telegram(
             f"🚀 [프로젝트2] 충전소 실시간 감시 시작\n"
             f"- 시작 시각: {now_kst_str()}\n"
-            f"- 감시 대상 수: {len(state['targets'])}건 | 확인 간격: {POLL_INTERVAL_SEC}초\n"
+            f"- 감시 대상 수: {len(state['targets'])}건 | 확인 간격: {'약 5분' if RUN_ONCE else f'{POLL_INTERVAL_SEC}초'}\n"
             f"- 이후에는 충전기 상태가 바뀔 때만 알려드립니다.\n"
             f"- 도움말: /help"
         )
@@ -946,6 +952,20 @@ def wait_for_commands(state: dict, until: float) -> None:
             time.sleep(min(3, max(0.0, until - time.monotonic())))
 
 
+def run_once(state: dict) -> None:
+    """명령 확인 → 충전기 1회 확인 → 알림 발송 → 그 사이 들어온 명령 확인 후 종료."""
+    global _run_hard_deadline
+    _run_hard_deadline = time.monotonic() + 90
+    if check_telegram(state):
+        save_state(state)
+    if poll_targets_once(state):
+        save_state(state)
+    if flush_pending_alerts(state):
+        save_state(state)
+    if check_telegram(state):
+        save_state(state)
+
+
 def run_loop(state: dict) -> None:
     global _run_hard_deadline
     deadline = time.monotonic() + MAX_RUNTIME_SEC
@@ -981,7 +1001,10 @@ def main() -> None:
         if not API_KEY:
             raise RuntimeError("CHARGER_API_KEY 환경변수가 비어 있습니다.")
         notify_first_start(state)
-        run_loop(state)
+        if RUN_ONCE:
+            run_once(state)
+        else:
+            run_loop(state)
         state["last_failure"] = ""
         save_state(state)
         print(f"[{now_kst_str()}] 감시 회차 정상 종료 ({round(time.monotonic() - start_mono, 1)}초)")
